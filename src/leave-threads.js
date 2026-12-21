@@ -38,15 +38,27 @@ function getWeekGvGDates(baseDate = new Date()) {
         .sort((a, b) => a - b);
 }
 
-function threadContent(date) {
+function threadContent(date, sheetUrl = null) {
     const { startHour, startMinute } = config.schedule;
     const time = `${startHour}:${String(startMinute).padStart(2, '0')}`;
-    return [
+    const lines = [
         `📅 **${threadTitle(date).replace('GVG請假', '')} ${time} 城戰請假**`,
         '',
         '無法參加請按「請假」，會晚到請按「晚到」。',
         '要補充原因可以直接在這串留言 🙏',
-    ].join('\n');
+    ];
+    if (sheetUrl) lines.push('', `📋 當天組隊表：${sheetUrl}`);
+    return lines.join('\n');
+}
+
+// 各城戰日的組隊表連結；試算表沒設定或讀取失敗就不附連結，不影響開帖
+async function lineupUrlsFor(dates) {
+    try {
+        return await lineupSheets.getLineupSheetUrls(dates);
+    } catch (error) {
+        console.log('[請假帖] 讀取組隊表連結失敗，帖子先不附連結:', error.message);
+        return new Map();
+    }
 }
 
 function starterButtons() {
@@ -240,13 +252,13 @@ async function getExistingThreads(forum) {
 }
 
 // 別人手動開的同名帖子沒有按鈕：在帖子裡補發一則按鈕訊息（只補一次）
-async function ensureButtonPanel(client, thread, date) {
+async function ensureButtonPanel(client, thread, date, sheetUrl) {
     if (thread.ownerId === client.user.id) return false; // bot 開的帖子第一則就有按鈕
     return serialize(async () => {
         const data = await loadData();
         const entry = threadEntry(data, thread.id, thread.name);
         if (entry.panelMessageId) return false;
-        const message = await thread.send({ content: threadContent(date), components: [starterButtons()] });
+        const message = await thread.send({ content: threadContent(date, sheetUrl), components: [starterButtons()] });
         entry.panelMessageId = message.id;
         await saveData(data);
         return true;
@@ -270,21 +282,24 @@ async function createWeeklyLeaveThreads(client, baseDate = new Date()) {
     }
 
     const existing = await getExistingThreads(forum);
+    const dates = getWeekGvGDates(baseDate);
+    const sheetUrls = await lineupUrlsFor(dates);
     const created = [];
     const panelAdded = [];
     const skipped = [];
 
-    for (const date of getWeekGvGDates(baseDate)) {
+    for (const date of dates) {
         const title = threadTitle(date);
+        const sheetUrl = sheetUrls.get(lineupSheets.lineupSheetTitle(date)) || null;
         const thread = existing.get(title);
         if (thread) {
-            if (await ensureButtonPanel(client, thread, date)) panelAdded.push(title);
+            if (await ensureButtonPanel(client, thread, date, sheetUrl)) panelAdded.push(title);
             else skipped.push(title);
             continue;
         }
         await forum.threads.create({
             name: title,
-            message: { content: threadContent(date), components: [starterButtons()] },
+            message: { content: threadContent(date, sheetUrl), components: [starterButtons()] },
         });
         created.push(title);
     }
@@ -300,21 +315,22 @@ async function createWeeklyLeaveThreads(client, baseDate = new Date()) {
 async function runWeeklySetup(client, baseDate = new Date()) {
     const result = { threads: null, sheets: null, errors: [] };
 
-    if (config.discord.leaveForumChannelId) {
-        try {
-            result.threads = await createWeeklyLeaveThreads(client, baseDate);
-        } catch (error) {
-            console.error('[請假帖] 開帖失敗:', error.message);
-            result.errors.push(`請假帖：${error.message}`);
-        }
-    }
-
+    // 先產生組隊表，開帖時才附得上當天組隊表的連結
     if (config.google.lineupSheetId) {
         try {
             result.sheets = await lineupSheets.createLineupSheets(getWeekGvGDates(baseDate));
         } catch (error) {
             console.error('[組隊表] 產生失敗:', error.message);
             result.errors.push(`組隊表：${error.message}`);
+        }
+    }
+
+    if (config.discord.leaveForumChannelId) {
+        try {
+            result.threads = await createWeeklyLeaveThreads(client, baseDate);
+        } catch (error) {
+            console.error('[請假帖] 開帖失敗:', error.message);
+            result.errors.push(`請假帖：${error.message}`);
         }
     }
 
