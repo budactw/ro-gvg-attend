@@ -1,7 +1,8 @@
-const { Client, GatewayIntentBits, EmbedBuilder, ChannelType } = require('discord.js');
+const { Client, GatewayIntentBits, EmbedBuilder, ChannelType, MessageFlags } = require('discord.js');
 const config = require('../config/config');
 const scheduler = require('./scheduler');
 const rolepicker = require('./rolepicker');
+const leaveThreads = require('./leave-threads');
 
 const client = new Client({
     intents: [
@@ -379,10 +380,44 @@ async function handleRolePickerPost(interaction) {
     }
 }
 
+// 處理 /leavepost 指令：手動開當週請假帖、產生組隊表（已存在的會略過）
+async function handleLeavePost(interaction) {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    try {
+        const { threads, sheets, errors } = await leaveThreads.runWeeklySetup(interaction.client);
+        const lines = [];
+        const report = (label, r) => {
+            if (!r) return;
+            if (r.created.length) lines.push(`✅ ${label}已建立：${r.created.join('、')}`);
+            if (r.panelAdded?.length) lines.push(`🔘 ${label}已補發按鈕：${r.panelAdded.join('、')}`);
+            if (r.skipped.length) lines.push(`⏭️ ${label}已存在，略過：${r.skipped.join('、')}`);
+        };
+        report('請假帖', threads);
+        report('組隊表', sheets);
+        errors.forEach(e => lines.push(`❌ ${e}`));
+        await interaction.editReply(lines.join('\n') || '沒有需要建立的項目');
+    } catch (error) {
+        console.error('[請假帖] 手動開帖失敗:', error);
+        await interaction.editReply(`❌ 開帖失敗：${error.message}`);
+    }
+}
+
 // 監聽指令
 client.on('interactionCreate', async (interaction) => {
     if (interaction.isButton()) {
-        if (interaction.customId.startsWith(rolepicker.CUSTOM_ID_PREFIX)) {
+        if (interaction.customId.startsWith(leaveThreads.CUSTOM_ID_PREFIX)) {
+            try {
+                await leaveThreads.handleButtonClick(interaction);
+            } catch (error) {
+                console.error('[請假帖] 按鈕處理錯誤:', error);
+                const reply = { content: '❌ 處理按鈕時發生錯誤', ephemeral: true };
+                if (interaction.replied || interaction.deferred) {
+                    await interaction.followUp(reply).catch(() => {});
+                } else {
+                    await interaction.reply(reply).catch(() => {});
+                }
+            }
+        } else if (interaction.customId.startsWith(rolepicker.CUSTOM_ID_PREFIX)) {
             try {
                 await rolepicker.handleButtonClick(interaction);
             } catch (error) {
@@ -432,6 +467,9 @@ client.on('interactionCreate', async (interaction) => {
             case 'rolepicker-post':
                 await handleRolePickerPost(interaction);
                 break;
+            case 'leavepost':
+                await handleLeavePost(interaction);
+                break;
         }
     } catch (error) {
         console.error('指令執行錯誤:', error);
@@ -454,6 +492,7 @@ client.once('clientReady', () => {
 
     // 啟動排程
     scheduler.setupSchedule();
+    leaveThreads.setupLeaveThreadSchedule(client);
 });
 
 module.exports = {
