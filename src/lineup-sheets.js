@@ -73,6 +73,30 @@ async function createLineupSheets(dates) {
     return { created, skipped };
 }
 
+/**
+ * 取得各城戰日組隊表分頁的網址（直接開到該分頁）。分頁不存在的日期不會出現在結果裡。
+ * @param {Date[]} dates
+ * @returns {Map<string, string>} 分頁名稱 → 網址
+ */
+async function getLineupSheetUrls(dates) {
+    const { lineupSheetId } = config.google;
+    const urls = new Map();
+    if (!lineupSheetId) return urls;
+    const sheets = await sheetsModule.initialize();
+    const meta = await sheets.spreadsheets.get({
+        spreadsheetId: lineupSheetId,
+        fields: 'sheets.properties(sheetId,title)',
+    });
+    const byTitle = new Map(meta.data.sheets.map(s => [s.properties.title, s.properties.sheetId]));
+    for (const date of dates) {
+        const title = lineupSheetTitle(date);
+        if (byTitle.has(title)) {
+            urls.set(title, `https://docs.google.com/spreadsheets/d/${lineupSheetId}/edit#gid=${byTitle.get(title)}`);
+        }
+    }
+    return urls;
+}
+
 // ---- DC 請假按鈕 → 請假登記 ----
 
 const LEAVE_SHEET = '請假登記';
@@ -252,6 +276,7 @@ module.exports = {
     lineupSheetTitle,
     lineupTitleForThread,
     createLineupSheets,
+    getLineupSheetUrls,
     dateFromThreadTitle,
     addDcLeave,
     removeDcLeave,
