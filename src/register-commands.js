@@ -131,6 +131,11 @@ const commands = [
                     { name: '只發每日任務／可並存', value: 'standalone' },
                 )
         ),
+
+    new SlashCommandBuilder()
+        .setName('leavepost')
+        .setDescription('開本週的城戰請假帖並產生組隊表（已存在的會略過）')
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageThreads),
 ].map(command => command.toJSON());
 
 async function registerCommands() {

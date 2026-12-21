@@ -6,10 +6,16 @@ module.exports = {
         guildId: process.env.GUILD_ID,
         defaultVoiceChannelId: process.env.DEFAULT_VOICE_CHANNEL_ID,
         notifyChannelId: process.env.NOTIFY_CHANNEL_ID,
+        leaveForumChannelId: process.env.LEAVE_FORUM_CHANNEL_ID,
     },
     google: {
         sheetId: process.env.GOOGLE_SHEET_ID,
         credentialsPath: './credentials.json',
+        // 城戰分組名單試算表（每週一自動複製範本分頁產生當週組隊表）
+        lineupSheetId: process.env.LINEUP_SHEET_ID,
+        lineupTemplateSheet: process.env.LINEUP_TEMPLATE_SHEET || '【範本】城戰名單',
+        // DC 請假按鈕用來把 DC 暱稱對應到遊戲 ID 的名冊分頁
+        lineupRosterSheet: process.env.LINEUP_ROSTER_SHEET || '公會名冊',
     },
     line: {
         groupUrl: process.env.LINE_GROUP_URL,
