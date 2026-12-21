@@ -389,6 +389,7 @@ async function handleLeavePost(interaction) {
         const report = (label, r) => {
             if (!r) return;
             if (r.created.length) lines.push(`✅ ${label}已建立：${r.created.join('、')}`);
+            if (r.panelAdded?.length) lines.push(`🔘 ${label}已補發按鈕：${r.panelAdded.join('、')}`);
             if (r.skipped.length) lines.push(`⏭️ ${label}已存在，略過：${r.skipped.join('、')}`);
         };
         report('請假帖', threads);

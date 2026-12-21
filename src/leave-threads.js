@@ -225,23 +225,38 @@ async function handleButtonClick(interaction) {
     await interaction.editReply(reply);
 }
 
-// 列出論壇裡現有的帖子標題（進行中＋最近封存），用來避免重複開帖
-async function getExistingTitles(forum) {
-    const titles = new Set();
+// 列出論壇裡現有的帖子（進行中＋最近封存），標題 → 帖子，用來避免重複開帖
+async function getExistingThreads(forum) {
+    const threads = new Map();
     const active = await forum.threads.fetchActive();
-    active.threads.forEach(t => titles.add(t.name));
+    active.threads.forEach(t => threads.set(t.name, t));
     try {
         const archived = await forum.threads.fetchArchived({ limit: 50 });
-        archived.threads.forEach(t => titles.add(t.name));
+        archived.threads.forEach(t => { if (!threads.has(t.name)) threads.set(t.name, t); });
     } catch (error) {
         console.log('[請假帖] 讀取封存帖子失敗，只比對進行中的帖子:', error.message);
     }
-    return titles;
+    return threads;
+}
+
+// 別人手動開的同名帖子沒有按鈕：在帖子裡補發一則按鈕訊息（只補一次）
+async function ensureButtonPanel(client, thread, date) {
+    if (thread.ownerId === client.user.id) return false; // bot 開的帖子第一則就有按鈕
+    return serialize(async () => {
+        const data = await loadData();
+        const entry = threadEntry(data, thread.id, thread.name);
+        if (entry.panelMessageId) return false;
+        const message = await thread.send({ content: threadContent(date), components: [starterButtons()] });
+        entry.panelMessageId = message.id;
+        await saveData(data);
+        return true;
+    });
 }
 
 /**
- * 在請假論壇開當週的城戰請假帖。已經存在同名帖子就跳過。
- * @returns {{ created: string[], skipped: string[] }}
+ * 在請假論壇開當週的城戰請假帖。
+ * 已經有同名帖子就不重開；如果那是別人手動開的、還沒有按鈕，就在帖子裡補發按鈕訊息。
+ * @returns {{ created: string[], panelAdded: string[], skipped: string[] }}
  */
 async function createWeeklyLeaveThreads(client, baseDate = new Date()) {
     const forumId = config.discord.leaveForumChannelId;
@@ -254,14 +269,17 @@ async function createWeeklyLeaveThreads(client, baseDate = new Date()) {
         throw new Error(`頻道 ${forumId} 不是論壇頻道`);
     }
 
-    const existing = await getExistingTitles(forum);
+    const existing = await getExistingThreads(forum);
     const created = [];
+    const panelAdded = [];
     const skipped = [];
 
     for (const date of getWeekGvGDates(baseDate)) {
         const title = threadTitle(date);
-        if (existing.has(title)) {
-            skipped.push(title);
+        const thread = existing.get(title);
+        if (thread) {
+            if (await ensureButtonPanel(client, thread, date)) panelAdded.push(title);
+            else skipped.push(title);
             continue;
         }
         await forum.threads.create({
@@ -271,8 +289,8 @@ async function createWeeklyLeaveThreads(client, baseDate = new Date()) {
         created.push(title);
     }
 
-    console.log(`[請假帖] 新增: ${created.join(', ') || '無'}；已存在略過: ${skipped.join(', ') || '無'}`);
-    return { created, skipped };
+    console.log(`[請假帖] 新增: ${created.join(', ') || '無'}；補發按鈕: ${panelAdded.join(', ') || '無'}；已存在略過: ${skipped.join(', ') || '無'}`);
+    return { created, panelAdded, skipped };
 }
 
 /**
