@@ -1,6 +1,7 @@
 const cron = require('node-cron');
 const config = require('../config/config');
 const sheets = require('./sheets');
+const lineupSheets = require('./lineup-sheets');
 
 let client = null;
 let sessionData = null;
@@ -154,9 +155,29 @@ async function recordAttendance() {
             `人數: ${memberNames.length} 人\n` +
             `成員: ${memberNames.join(', ')}`
         );
+
+        await lineupSheets.syncTodayAttendance();
     } catch (error) {
         console.error('[記錄失敗]', error);
     }
+}
+
+// Discord embed 每個欄位上限 1024 字，名單太長時只列前面的人並註明總人數
+const EMBED_FIELD_LIMIT = 1024;
+
+function formatNameList(names) {
+    if (names.length === 0) return '無';
+    const full = names.join(', ');
+    if (full.length <= EMBED_FIELD_LIMIT) return full;
+
+    const suffix = ` …等 ${names.length} 人`;
+    let text = '';
+    for (const name of names) {
+        const next = text ? `${text}, ${name}` : name;
+        if (next.length + suffix.length > EMBED_FIELD_LIMIT) break;
+        text = next;
+    }
+    return text + suffix;
 }
 
 // 發送活動總結
@@ -169,6 +190,9 @@ async function sendSummary() {
             return;
         }
 
+        // 結算：把沒到的人也標上紅色（放在發通知之前，通知失敗也不影響）
+        await lineupSheets.syncTodayAttendance({ final: true });
+
         const { EmbedBuilder } = require('discord.js');
 
         const embed = new EmbedBuilder()
@@ -178,17 +202,17 @@ async function sendSummary() {
             .addFields(
                 {
                     name: `✅ 準時出席 (${stats.onTime.length} 人)`,
-                    value: stats.onTime.length > 0 ? stats.onTime.join(', ') : '無',
+                    value: formatNameList(stats.onTime),
                     inline: false,
                 },
                 {
                     name: `⚠️ 晚到 (${stats.late.length} 人)`,
-                    value: stats.late.length > 0 ? stats.late.join(', ') : '無',
+                    value: formatNameList(stats.late),
                     inline: false,
                 },
                 {
                     name: `❌ 缺席 (${stats.absent.length} 人)`,
-                    value: stats.absent.length > 0 ? stats.absent.join(', ') : '無',
+                    value: formatNameList(stats.absent),
                     inline: false,
                 }
             )

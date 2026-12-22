@@ -138,6 +138,7 @@ async function handleTest(interaction) {
                     `👥 人數: ${memberNames.length} 人\n` +
                     `成員: ${memberNames.join(', ')}`
                 );
+                await require('./lineup-sheets').syncTodayAttendance();
                 break;
             }
 

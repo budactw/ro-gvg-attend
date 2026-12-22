@@ -121,23 +121,23 @@ function stripGuildPrefix(name) {
     return name.replace(/^(凌雲閣?|朱諾)\s*-\s*/, '').trim();
 }
 
-// DC 顯示名稱 → 名冊遊戲 ID：先比 DC暱稱 欄，再比 ID／別名；都對不到就用去掉前綴的暱稱
-async function resolveGameId(displayName) {
+// 讀名冊一次，供多筆名稱比對共用
+async function loadRoster() {
     const sheets = await sheetsModule.initialize();
     const res = await sheets.spreadsheets.values.get({
         spreadsheetId: config.google.lineupSheetId,
-        range: `'${config.google.lineupRosterSheet}'!A2:Z`,
+        range: `'${config.google.lineupRosterSheet}'!A1:Z`,
     });
-    const rows = res.data.values || [];
-    const header = (await sheets.spreadsheets.values.get({
-        spreadsheetId: config.google.lineupSheetId,
-        range: `'${config.google.lineupRosterSheet}'!1:1`,
-    })).data.values?.[0] || [];
-    const dcCol = header.indexOf('DC暱稱');
-    const aliasCols = header
-        .map((h, i) => (/^別名/.test(h) ? i : -1))
-        .filter(i => i >= 0);
+    const [header = [], ...rows] = res.data.values || [];
+    return {
+        rows,
+        dcCol: header.indexOf('DC暱稱'),
+        aliasCols: header.map((h, i) => (/^別名/.test(h) ? i : -1)).filter(i => i >= 0),
+    };
+}
 
+// DC 顯示名稱 → 名冊遊戲 ID：先比 DC暱稱 欄，再比 ID／別名；都對不到就用去掉前綴的暱稱
+function matchRoster({ rows, dcCol, aliasCols }, displayName) {
     if (dcCol >= 0) {
         const hit = rows.find(r => (r[dcCol] || '').trim() === displayName.trim());
         if (hit) return { id: hit[0], matched: true };
@@ -146,6 +146,10 @@ async function resolveGameId(displayName) {
     const hit = rows.find(r => r[0] === stripped || aliasCols.some(i => (r[i] || '').trim() === stripped));
     if (hit) return { id: hit[0], matched: true };
     return { id: stripped, matched: false };
+}
+
+async function resolveGameId(displayName) {
+    return matchRoster(await loadRoster(), displayName);
 }
 
 function nowStamp() {
@@ -272,6 +276,100 @@ async function setLateNote(displayName, sheetTitle, on) {
     return { id, matched, cells: data.length };
 }
 
+// ---- 出席記錄 → 組隊表編號底色 ----
+
+const WHITE = { red: 1, green: 1, blue: 1 };
+const ATTENDANCE_COLORS = {
+    onTime: { red: 0.42, green: 0.78, blue: 0.42 }, // 綠：準時
+    late: { red: 1, green: 0.85, blue: 0.2 },       // 黃：遲到
+    absent: { red: 0.92, green: 0.35, blue: 0.35 }, // 紅：未到
+};
+
+/**
+ * 依當天出席統計，把組隊表上每個人前面的編號塗色。
+ * 每次都重算整張表，所以中途換人、補到場都會更新。
+ * 未到只在 final（活動結束）時才塗；請假的人不算未到；
+ * 名冊沒填 DC 暱稱、出席裡也沒看到的人無從判斷，保持白底並回報在 unknown。
+ * @param {Date} date
+ * @param {{ onTime: string[], late: string[] }} stats DC 顯示名稱
+ * @param {{ final?: boolean, title?: string }} options
+ * @returns {null | { onTime: string[], late: string[], absent: string[], unknown: string[] }} null = 沒有當天的組隊表或還沒有出席資料
+ */
+async function paintAttendance(date, stats, { final = false, title = lineupSheetTitle(date) } = {}) {
+    const { lineupSheetId } = config.google;
+    // 完全沒有出席資料時不動，避免抓取失敗卻把所有人標成未到
+    if (!lineupSheetId || !stats || stats.onTime.length + stats.late.length === 0) return null;
+
+    const sheets = await sheetsModule.initialize();
+    const meta = await sheets.spreadsheets.get({
+        spreadsheetId: lineupSheetId,
+        fields: 'sheets.properties(sheetId,title)',
+    });
+    const sheet = meta.data.sheets.find(s => s.properties.title === title);
+    if (!sheet) return null;
+    const { sheetId } = sheet.properties;
+
+    const roster = await loadRoster();
+    const idsOf = names => new Set(names.map(n => matchRoster(roster, n).id));
+    const onTime = idsOf(stats.onTime);
+    const late = idsOf(stats.late);
+    const hasDc = new Set(roster.rows.filter(r => (r[roster.dcCol] || '').trim()).map(r => r[0]));
+
+    const res = await sheets.spreadsheets.values.batchGet({
+        spreadsheetId: lineupSheetId,
+        ranges: [`'${title}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`, `'${title}'!AA24:AA`],
+    });
+    const [grid, leaveRange] = res.data.valueRanges.map(v => v.values || []);
+    const onLeave = new Set(leaveRange.map(r => (r[0] || '').trim()).filter(Boolean));
+
+    const result = { onTime: [], late: [], absent: [], unknown: [] };
+    const requests = TEAM_ID_COLUMNS.map(idCol => {
+        const idIdx = idCol.charCodeAt(0) - 65;
+        const rows = [];
+        for (let i = 0; i <= LINEUP_LAST_ROW - LINEUP_FIRST_ROW; i++) {
+            const id = (grid[i]?.[idIdx] || '').trim();
+            let status = null;
+            if (id) {
+                // 同一人有多個 DC 帳號時，以較好的狀態為準
+                if (onTime.has(id)) status = 'onTime';
+                else if (late.has(id)) status = 'late';
+                else if (onLeave.has(id)) status = null;
+                else if (!hasDc.has(id)) result.unknown.push(id);
+                else if (final) status = 'absent';
+            }
+            if (status) result[status].push(id);
+            rows.push({ values: [{ userEnteredFormat: { backgroundColor: ATTENDANCE_COLORS[status] || WHITE } }] });
+        }
+        return {
+            updateCells: {
+                // 編號在 ID 左邊一欄
+                start: { sheetId, rowIndex: LINEUP_FIRST_ROW - 1, columnIndex: idIdx - 1 },
+                rows,
+                fields: 'userEnteredFormat.backgroundColor',
+            },
+        };
+    });
+    await sheets.spreadsheets.batchUpdate({ spreadsheetId: lineupSheetId, requestBody: { requests } });
+    return result;
+}
+
+/** 讀今天的出席統計並塗色；失敗只記 log，不影響出席記錄本身。 */
+async function syncTodayAttendance({ final = false } = {}) {
+    try {
+        const result = await paintAttendance(new Date(), await sheetsModule.getTodayStats(), { final });
+        if (!result) {
+            console.log('[組隊表] 沒有今天的組隊表或出席資料，略過編號底色');
+            return;
+        }
+        console.log(`[組隊表] 編號底色已更新：準時 ${result.onTime.length}、遲到 ${result.late.length}、未到 ${result.absent.length}`);
+        if (result.unknown.length) {
+            console.log(`[組隊表] 名冊沒有 DC 暱稱、無法判斷出席：${result.unknown.join('、')}`);
+        }
+    } catch (error) {
+        console.error('[組隊表] 編號底色更新失敗:', error.message);
+    }
+}
+
 module.exports = {
     lineupSheetTitle,
     lineupTitleForThread,
@@ -281,4 +379,6 @@ module.exports = {
     addDcLeave,
     removeDcLeave,
     setLateNote,
+    paintAttendance,
+    syncTodayAttendance,
 };
