@@ -38,13 +38,27 @@ function getWeekGvGDates(baseDate = new Date()) {
         .sort((a, b) => a - b);
 }
 
-function threadContent(date, sheetUrl = null) {
+function startTimeText() {
     const { startHour, startMinute } = config.schedule;
-    const time = `${startHour}:${String(startMinute).padStart(2, '0')}`;
+    return `${startHour}:${String(startMinute).padStart(2, '0')}`;
+}
+
+// 城戰開始後就不再受理請假；標題認不出日期的帖子不限制
+function isLeaveClosed(threadName, at = new Date()) {
+    const start = lineupSheets.dateFromThreadTitle(threadName, at);
+    if (!start) return false;
+    const { startHour, startMinute } = config.schedule;
+    start.setHours(startHour, startMinute, 0, 0);
+    return at >= start;
+}
+
+function threadContent(date, sheetUrl = null) {
+    const time = startTimeText();
     const lines = [
         `📅 **${threadTitle(date).replace('GVG請假', '')} ${time} 城戰請假**`,
         '',
         '無法參加請按「請假」，會晚到請按「晚到」。',
+        `${time} 城戰開始後不再受理請假。`,
         '要補充原因可以直接在這串留言 🙏',
     ];
     if (sheetUrl) lines.push('', `📋 當天組隊表：${sheetUrl}`);
@@ -182,6 +196,7 @@ async function syncToSheet(key, op, threadName, displayName) {
 /**
  * 處理請假帖上的按鈕。
  * - 請假／晚到：登記（兩者互斥），回一則只有本人看得到的訊息，附「取消」按鈕
+ * - 城戰開始後不再受理新的請假；晚到與取消不受影響
  * - 取消請假／取消晚到：從名單移除
  * 名單變動後更新帖子裡的名單訊息。
  */
@@ -219,6 +234,10 @@ async function handleButtonClick(interaction) {
 
         if (entry[key][userId]) {
             return { content: `你已經登記${label}了。`, components: [cancelButton(key)] };
+        }
+        // 以按下按鈕的時間為準，排隊處理的延遲不算
+        if (key === 'leave' && isLeaveClosed(thread.name, new Date(interaction.createdTimestamp))) {
+            return { content: `⛔ 城戰已在 ${startTimeText()} 開始，不再受理請假，請直接聯絡幹部。`, components: [] };
         }
         const other = key === 'leave' ? 'late' : 'leave';
         const switched = Boolean(entry[other][userId]);
