@@ -14,6 +14,29 @@ function formatSheetDate(date) {
     return `${date.getFullYear()}/${mm}/${dd}`;
 }
 
+// 複製分頁不會帶過「編輯時顯示警告」的設定，要另外補上；失敗不影響組隊表本身
+async function copyWarnings(protections, sheetId, title) {
+    const requests = protections.filter(p => p.warningOnly && p.range).map(p => ({
+        addProtectedRange: {
+            protectedRange: {
+                range: { ...p.range, sheetId },
+                description: p.description,
+                warningOnly: true,
+            },
+        },
+    }));
+    if (requests.length === 0) return;
+    try {
+        const sheets = await sheetsModule.initialize();
+        await sheets.spreadsheets.batchUpdate({
+            spreadsheetId: config.google.lineupSheetId,
+            requestBody: { requests },
+        });
+    } catch (error) {
+        console.error(`[組隊表] ${title} 編輯警告設定失敗:`, error.message);
+    }
+}
+
 /**
  * 依範本分頁複製出各城戰日的組隊分頁，並把 AA22 的城戰日期改成當天。
  * 範本的組隊、請假名單公式、條件格式都會一起帶過去；同名分頁已存在就跳過。
@@ -29,13 +52,15 @@ async function createLineupSheets(dates) {
     const sheets = await sheetsModule.initialize();
     const meta = await sheets.spreadsheets.get({
         spreadsheetId: lineupSheetId,
-        fields: 'sheets.properties(sheetId,title,index)',
+        fields: 'sheets(properties(sheetId,title,index),protectedRanges)',
     });
     const all = meta.data.sheets.map(s => s.properties);
     const template = all.find(p => p.title === lineupTemplateSheet);
     if (!template) {
         throw new Error(`找不到範本分頁「${lineupTemplateSheet}」`);
     }
+    const templateProtections = meta.data.sheets
+        .find(s => s.properties.sheetId === template.sheetId).protectedRanges || [];
     const existing = new Set(all.map(p => p.title));
 
     const created = [];
@@ -48,7 +73,7 @@ async function createLineupSheets(dates) {
             skipped.push(title);
             continue;
         }
-        await sheets.spreadsheets.batchUpdate({
+        const res = await sheets.spreadsheets.batchUpdate({
             spreadsheetId: lineupSheetId,
             requestBody: {
                 requests: [{
@@ -66,6 +91,7 @@ async function createLineupSheets(dates) {
             valueInputOption: 'USER_ENTERED',
             requestBody: { values: [[formatSheetDate(date)]] },
         });
+        await copyWarnings(templateProtections, res.data.replies[0].duplicateSheet.properties.sheetId, title);
         created.unshift(title);
     }
 
