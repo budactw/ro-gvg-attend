@@ -37,8 +37,20 @@ async function copyWarnings(protections, sheetId, title) {
     }
 }
 
+// 新版面的城戰日期填在 I36（H36 有標籤），AA22 是引用它的公式；舊版面直接填 AA22
+const DATE_LABEL = '填城戰日期';
+
+async function findDateCell(title) {
+    const sheets = await sheetsModule.initialize();
+    const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: config.google.lineupSheetId,
+        range: `'${title}'!H36`,
+    });
+    return (res.data.values?.[0]?.[0] || '').trim() === DATE_LABEL ? 'I36' : 'AA22';
+}
+
 /**
- * 依範本分頁複製出各城戰日的組隊分頁，並把 AA22 的城戰日期改成當天。
+ * 依範本分頁複製出各城戰日的組隊分頁，並填上當天的城戰日期。
  * 範本的組隊、請假名單公式、條件格式都會一起帶過去；同名分頁已存在就跳過。
  * @param {Date[]} dates
  * @returns {{ created: string[], skipped: string[] }}
@@ -87,7 +99,7 @@ async function createLineupSheets(dates) {
         });
         await sheets.spreadsheets.values.update({
             spreadsheetId: lineupSheetId,
-            range: `'${title}'!AA22`,
+            range: `'${title}'!${await findDateCell(title)}`,
             valueInputOption: 'USER_ENTERED',
             requestBody: { values: [[formatSheetDate(date)]] },
         });
