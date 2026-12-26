@@ -314,6 +314,85 @@ async function setLateNote(displayName, sheetTitle, on) {
     return { id, matched, cells: data.length };
 }
 
+// ---- DC 請假 → 清空組隊表上的位置，取消時放回 ----
+
+// 讀組隊區；分頁不存在時回傳 null
+async function readLineupGrid(sheetTitle) {
+    const sheets = await sheetsModule.initialize();
+    const meta = await sheets.spreadsheets.get({
+        spreadsheetId: config.google.lineupSheetId,
+        fields: 'sheets.properties.title',
+    });
+    if (!meta.data.sheets.some(s => s.properties.title === sheetTitle)) return null;
+    const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: config.google.lineupSheetId,
+        range: `'${sheetTitle}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`,
+    });
+    return res.data.values || [];
+}
+
+// 這個人佔的每一格（雙開會有多格），含 ID、職業、備註
+function findSlots(grid, id) {
+    const slots = [];
+    grid.forEach((row, i) => {
+        for (const col of TEAM_ID_COLUMNS) {
+            const idx = col.charCodeAt(0) - 65;
+            if ((row[idx] || '').trim() !== id) continue;
+            slots.push({
+                col,
+                row: LINEUP_FIRST_ROW + i,
+                values: [row[idx], row[idx + 1] || '', row[idx + 2] || ''],
+            });
+        }
+    });
+    return slots;
+}
+
+function slotRange(sheetTitle, { col, row }) {
+    return `'${sheetTitle}'!${col}${row}:${colOffset(col, 2)}${row}`;
+}
+
+/**
+ * 把這個人從組隊表上清掉（ID、職業、備註）。
+ * @returns {Array<{ col: string, row: number, values: string[] }>} 清掉的位置，取消請假時用來放回
+ */
+async function clearLeaveSlots(id, sheetTitle) {
+    const grid = await readLineupGrid(sheetTitle);
+    const slots = grid ? findSlots(grid, id) : [];
+    if (slots.length) {
+        const sheets = await sheetsModule.initialize();
+        await sheets.spreadsheets.values.batchClear({
+            spreadsheetId: config.google.lineupSheetId,
+            requestBody: { ranges: slots.map(slot => slotRange(sheetTitle, slot)) },
+        });
+    }
+    return slots;
+}
+
+/**
+ * 取消請假時放回原本的位置。位置已經排了別人就不動；幹部已另外排他也不動。
+ * @returns {{ restored: number, taken: number }}
+ */
+async function restoreLeaveSlots(sheetTitle, slots) {
+    if (!slots?.length) return { restored: 0, taken: 0 };
+    const grid = await readLineupGrid(sheetTitle);
+    if (!grid || findSlots(grid, slots[0].values[0].trim()).length) return { restored: 0, taken: 0 };
+
+    const free = slots.filter(({ col, row }) =>
+        !(grid[row - LINEUP_FIRST_ROW]?.[col.charCodeAt(0) - 65] || '').trim());
+    if (free.length) {
+        const sheets = await sheetsModule.initialize();
+        await sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId: config.google.lineupSheetId,
+            requestBody: {
+                valueInputOption: 'RAW',
+                data: free.map(slot => ({ range: slotRange(sheetTitle, slot), values: [slot.values] })),
+            },
+        });
+    }
+    return { restored: free.length, taken: slots.length - free.length };
+}
+
 // ---- 出席記錄 → 組隊表編號底色 ----
 
 const WHITE = { red: 1, green: 1, blue: 1 };
@@ -417,6 +496,8 @@ module.exports = {
     addDcLeave,
     removeDcLeave,
     setLateNote,
+    clearLeaveSlots,
+    restoreLeaveSlots,
     paintAttendance,
     syncTodayAttendance,
 };

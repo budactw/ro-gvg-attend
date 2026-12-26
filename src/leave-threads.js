@@ -157,30 +157,35 @@ async function upsertSummary(thread, entry) {
 
 /**
  * 把 DC 按鈕同步到試算表：
- * - 請假 → 請假登記新增／刪除一列
+ * - 請假 → 請假登記新增一列，並清空他在組隊表上的位置；取消時刪除登記並放回原位
  * - 晚到 → 當場組隊表上這個人的備註加上／拿掉「晚到」
  * 試算表出錯不影響按鈕本身，只在回覆裡提示。
  * @param {'leave'|'late'} key
  * @param {'add'|'remove'} op
+ * @param {object} entry 這個帖子的資料；清掉的位置記在 entry.slots[userId]，呼叫端要負責存檔
  * @returns {string} 要附加在回覆後面的說明（沒事就空字串）
  */
-async function syncToSheet(key, op, threadName, displayName) {
+async function syncToSheet(key, op, threadName, displayName, entry, userId) {
     if (!config.google.lineupSheetId) return '';
     const date = lineupSheets.dateFromThreadTitle(threadName);
     if (!date) return '';
     try {
+        const sheetTitle = lineupSheets.lineupTitleForThread(threadName, date);
         if (key === 'leave') {
             if (op === 'add') {
                 const { id, matched } = await lineupSheets.addDcLeave(displayName, date);
-                console.log(`[請假帖] 已寫入請假登記：${id}（${threadName}）`);
+                const slots = await lineupSheets.clearLeaveSlots(id, sheetTitle);
+                if (slots.length) entry.slots = { ...entry.slots, [userId]: slots };
+                console.log(`[請假帖] 已寫入請假登記：${id}（${threadName}），清空組隊表 ${slots.length} 格`);
                 return matched ? '' : `\n⚠️ 名冊找不到你的 DC 暱稱，已先用「${id}」登記，請幹部到公會名冊補上。`;
             }
             const n = await lineupSheets.removeDcLeave(displayName, date);
-            console.log(`[請假帖] 已從請假登記移除 ${n} 筆：${displayName}（${threadName}）`);
-            return '';
+            const { restored, taken } = await lineupSheets.restoreLeaveSlots(sheetTitle, entry.slots?.[userId]);
+            if (entry.slots) delete entry.slots[userId];
+            console.log(`[請假帖] 已從請假登記移除 ${n} 筆：${displayName}（${threadName}），放回組隊表 ${restored} 格`);
+            return taken ? '\n⚠️ 你原本的位置已經排了別人，請聯絡幹部重新安排。' : '';
         }
 
-        const sheetTitle = lineupSheets.lineupTitleForThread(threadName, date);
         const { id, cells } = await lineupSheets.setLateNote(displayName, sheetTitle, op === 'add');
         console.log(`[請假帖] ${sheetTitle}｜${id} 備註${op === 'add' ? '加上' : '拿掉'}晚到（${cells} 格）`);
         if (op === 'add' && cells === 0) {
@@ -228,7 +233,8 @@ async function handleButtonClick(interaction) {
             delete entry[key][userId];
             await upsertSummary(thread, entry);
             await saveData(data);
-            const sheetNote = await syncToSheet(key, 'remove', thread.name, name);
+            const sheetNote = await syncToSheet(key, 'remove', thread.name, name, entry, userId);
+            await saveData(data);
             return { content: `↩️ 已取消${label}。${sheetNote}`, components: [] };
         }
 
@@ -246,8 +252,9 @@ async function handleButtonClick(interaction) {
         await upsertSummary(thread, entry);
         await saveData(data);
         let sheetNote = '';
-        if (switched) sheetNote += await syncToSheet(other, 'remove', thread.name, name);
-        sheetNote += await syncToSheet(key, 'add', thread.name, name);
+        if (switched) sheetNote += await syncToSheet(other, 'remove', thread.name, name, entry, userId);
+        sheetNote += await syncToSheet(key, 'add', thread.name, name, entry, userId);
+        await saveData(data);
         const note = switched ? `（已從${ACTIONS[other].label}改為${label}）` : '';
         return { content: `✅ 已登記${label}${note}${sheetNote}`, components: [cancelButton(key)] };
     });
