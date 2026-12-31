@@ -17,6 +17,11 @@ module.exports = {
         // DC 請假按鈕用來把 DC 暱稱對應到遊戲 ID 的名冊分頁
         lineupRosterSheet: process.env.LINEUP_ROSTER_SHEET || '公會名冊',
     },
+    voiceStats: {
+        // 同一時間只能有一隻機器人記錄，所以預設關閉，只在正式機打開
+        enabled: process.env.VOICE_STATS_ENABLED === 'true',
+        activeMinutes: 60, // 當月累計滿幾分鐘算「活躍」
+    },
     line: {
         groupUrl: process.env.LINE_GROUP_URL,
     },
