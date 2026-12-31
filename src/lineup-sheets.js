@@ -186,6 +186,13 @@ function matchRoster({ rows, dcCol, aliasCols }, displayName) {
     return { id: stripped, matched: false };
 }
 
+// 同一個 DC 暱稱可能有多隻角色（名冊多列），回傳這個人的所有遊戲 ID
+function idsOfPerson({ rows, dcCol }, id) {
+    if (dcCol < 0) return [id];
+    const dcNames = new Set(rows.filter(r => r[0] === id).map(r => (r[dcCol] || '').trim()).filter(Boolean));
+    return [id, ...rows.filter(r => r[0] && dcNames.has((r[dcCol] || '').trim())).map(r => r[0])];
+}
+
 async function resolveGameId(displayName) {
     return matchRoster(await loadRoster(), displayName);
 }
@@ -405,6 +412,7 @@ const ATTENDANCE_COLORS = {
 /**
  * 依當天出席統計，把組隊表上每個人前面的編號塗色。
  * 每次都重算整張表，所以中途換人、補到場都會更新。
+ * 同一個 DC 暱稱的多隻角色視為同一人，出席與請假都一起算。
  * 未到只在 final（活動結束）時才塗；請假的人不算未到；
  * 名冊沒填 DC 暱稱、出席裡也沒看到的人無從判斷，保持白底並回報在 unknown。
  * @param {Date} date
@@ -427,7 +435,7 @@ async function paintAttendance(date, stats, { final = false, title = lineupSheet
     const { sheetId } = sheet.properties;
 
     const roster = await loadRoster();
-    const idsOf = names => new Set(names.map(n => matchRoster(roster, n).id));
+    const idsOf = names => new Set(names.flatMap(n => idsOfPerson(roster, matchRoster(roster, n).id)));
     const onTime = idsOf(stats.onTime);
     const late = idsOf(stats.late);
     const hasDc = new Set(roster.rows.filter(r => (r[roster.dcCol] || '').trim()).map(r => r[0]));
@@ -437,7 +445,7 @@ async function paintAttendance(date, stats, { final = false, title = lineupSheet
         ranges: [`'${title}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`, `'${title}'!AA24:AA`],
     });
     const [grid, leaveRange] = res.data.valueRanges.map(v => v.values || []);
-    const onLeave = new Set(leaveRange.map(r => (r[0] || '').trim()).filter(Boolean));
+    const onLeave = new Set(leaveRange.map(r => (r[0] || '').trim()).filter(Boolean).flatMap(id => idsOfPerson(roster, id)));
 
     const result = { onTime: [], late: [], absent: [], unknown: [] };
     const requests = TEAM_ID_COLUMNS.map(idCol => {
