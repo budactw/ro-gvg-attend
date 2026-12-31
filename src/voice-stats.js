@@ -4,12 +4,11 @@ const cron = require('node-cron');
 const { EmbedBuilder, PermissionFlagsBits, escapeMarkdown } = require('discord.js');
 const config = require('../config/config');
 const sheetsModule = require('./sheets');
-const lineupSheets = require('./lineup-sheets');
 
 const DATA_DIR = path.join(__dirname, '..', 'data', 'voice-stats');
 const SETTINGS_FILE = path.join(DATA_DIR, 'settings.json');
 const MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
-const HEADER = ['排名', 'DC暱稱', '總分鐘數', '時數', '活躍天數', '最常待的頻道', '活躍', '名冊成員', 'DC ID'];
+const HEADER = ['排名', 'DC暱稱', '總分鐘數', '時數', '活躍天數', '最常待的頻道', '活躍', 'DC ID'];
 const HEADER_ROW = 3;
 
 const pad = n => String(n).padStart(2, '0');
@@ -141,16 +140,7 @@ function formatMinutes(minutes) {
 
 // ---- 月報分頁 ----
 
-async function getRosterIds() {
-    try {
-        return await lineupSheets.getRosterDcIds();
-    } catch (error) {
-        console.error('[語音統計] 讀不到名冊，月報先不標名冊成員:', error.message);
-        return null;
-    }
-}
-
-function reportValues(state, rosterIds, now) {
+function reportValues(state, now) {
     const { people, activeCount, totalMinutes } = summarize(state);
     const { activeMinutes } = config.voiceStats;
     const summary = [
@@ -173,7 +163,6 @@ function reportValues(state, rosterIds, now) {
             p.days,
             p.channels[0]?.name || '',
             p.active ? '✓' : '',
-            rosterIds?.has(p.id) ? '✓' : '',
             p.id,
         ]),
     ];
@@ -244,7 +233,7 @@ async function ensureReportSheet(api, spreadsheetId, title, rowCount) {
                 },
                 width(1, 200),
                 width(5, 200),
-                width(8, 170),
+                width(7, 170),
             ],
         },
     });
@@ -254,7 +243,7 @@ async function writeReport(state, now = new Date()) {
     const api = await sheetsModule.initialize();
     const spreadsheetId = config.google.sheetId;
     const title = reportTitle(state.month);
-    const values = reportValues(state, await getRosterIds(), now);
+    const values = reportValues(state, now);
     await ensureReportSheet(api, spreadsheetId, title, values.length);
 
     // 分頁上的總數比手上的多，代表紀錄檔遺失或有另一隻機器人在記，不能蓋掉
