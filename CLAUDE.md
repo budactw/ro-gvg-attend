@@ -30,6 +30,7 @@ src/
 ├── discord.js        # Discord client, slash command handlers
 ├── sheets.js         # Google Sheets API operations
 ├── scheduler.js      # Cron jobs for auto-recording during GvG time
+├── voice-stats.js    # Monthly voice activity stats (per-minute counting, sheet report, monthly post)
 └── register-commands.js  # One-time script to register slash commands
 ```
 
@@ -37,7 +38,9 @@ src/
 
 - **Scheduler** (`scheduler.js`): Runs cron jobs on Wed/Sun 21:00-22:00, records attendance every 10 minutes, sends summary at end
 - **Sheets** (`sheets.js`): Manages attendance grid (dates as columns, members as rows), tracks on-time (✓) vs late (遲) attendance
-- **Discord** (`discord.js`): Handles `/attend`, `/setchannel`, `/setnotify`, `/status` commands
+- **Voice stats** (`voice-stats.js`): Only runs when `VOICE_STATS_ENABLED=true` (one bot instance only). Counts one minute per member per tick into `data/voice-stats/YYYY-MM.json`, updates the `YYYY-MM 語音統計` tab hourly, posts last month's top 10 on the 1st. Skips the AFK channel, channels the bot cannot view, bots, deafened members and anyone alone in a channel
+- `sheets.js` reads/writes the **first visible tab** of `GOOGLE_SHEET_ID` (no tab name in its ranges), so new tabs must always be appended at the end
+- **Discord** (`discord.js`): Handles `/attend`, `/setchannel`, `/setnotify`, `/status`, `/voicestats`, `/voicestats-channel` and other commands
 
 ### Configuration
 

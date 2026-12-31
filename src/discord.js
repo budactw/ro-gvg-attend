@@ -1,8 +1,9 @@
-const { Client, GatewayIntentBits, EmbedBuilder, ChannelType, MessageFlags } = require('discord.js');
+const { Client, GatewayIntentBits, EmbedBuilder, ChannelType, MessageFlags, PermissionFlagsBits } = require('discord.js');
 const config = require('../config/config');
 const scheduler = require('./scheduler');
 const rolepicker = require('./rolepicker');
 const leaveThreads = require('./leave-threads');
+const voiceStats = require('./voice-stats');
 
 const client = new Client({
     intents: [
@@ -403,6 +404,32 @@ async function handleLeavePost(interaction) {
     }
 }
 
+// 處理 /voicestats 指令
+async function handleVoiceStats(interaction) {
+    await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    await interaction.editReply(await voiceStats.buildReply({
+        month: interaction.options.getString('month')?.trim(),
+        user: interaction.options.getUser('member'),
+    }));
+}
+
+// 處理 /voicestats-channel 指令
+async function handleVoiceStatsChannel(interaction) {
+    const { id } = interaction.options.getChannel('channel', true);
+    const channel = await interaction.guild.channels.fetch(id).catch(() => null);
+    const needed = [
+        PermissionFlagsBits.ViewChannel,
+        channel?.isThread() ? PermissionFlagsBits.SendMessagesInThreads : PermissionFlagsBits.SendMessages,
+        PermissionFlagsBits.EmbedLinks,
+    ];
+    if (!channel?.permissionsFor(interaction.guild.members.me)?.has(needed)) {
+        await interaction.reply({ content: '❌ 機器人在該頻道沒有「檢視頻道、發送訊息、嵌入連結」權限', flags: MessageFlags.Ephemeral });
+        return;
+    }
+    await voiceStats.setReportChannel(channel.id);
+    await interaction.reply({ content: `✅ 每月 1 號 00:00 會在 **${channel.name}** 公布上個月的語音統計`, flags: MessageFlags.Ephemeral });
+}
+
 // 監聽指令
 client.on('interactionCreate', async (interaction) => {
     if (interaction.isButton()) {
@@ -471,6 +498,12 @@ client.on('interactionCreate', async (interaction) => {
             case 'leavepost':
                 await handleLeavePost(interaction);
                 break;
+            case 'voicestats':
+                await handleVoiceStats(interaction);
+                break;
+            case 'voicestats-channel':
+                await handleVoiceStatsChannel(interaction);
+                break;
         }
     } catch (error) {
         console.error('指令執行錯誤:', error);
@@ -494,6 +527,7 @@ client.once('clientReady', () => {
     // 啟動排程
     scheduler.setupSchedule();
     leaveThreads.setupLeaveThreadSchedule(client);
+    voiceStats.setupVoiceStats(client);
 });
 
 module.exports = {

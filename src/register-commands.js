@@ -136,6 +136,28 @@ const commands = [
         .setName('leavepost')
         .setDescription('開本週的城戰請假帖並產生組隊表（已存在的會略過）')
         .setDefaultMemberPermissions(PermissionFlagsBits.ManageThreads),
+
+    new SlashCommandBuilder()
+        .setName('voicestats')
+        .setDescription('查看每月語音活躍排行')
+        .addUserOption(option =>
+            option.setName('member').setDescription('只看某個人（可選）').setRequired(false)
+        )
+        .addStringOption(option =>
+            option.setName('month').setDescription('月份，例如 2027-01（預設本月）').setRequired(false)
+        ),
+
+    new SlashCommandBuilder()
+        .setName('voicestats-channel')
+        .setDescription('設定每月 1 號公布語音統計的頻道')
+        .setDefaultMemberPermissions(PermissionFlagsBits.ManageGuild)
+        .addChannelOption(option =>
+            option
+                .setName('channel')
+                .setDescription('要公布的文字頻道或討論串')
+                .addChannelTypes(ChannelType.GuildText, ChannelType.GuildAnnouncement, ChannelType.PublicThread, ChannelType.PrivateThread)
+                .setRequired(true)
+        ),
 ].map(command => command.toJSON());
 
 async function registerCommands() {
