@@ -112,7 +112,7 @@ function summarize(state) {
             channels: Object.entries(user.channels)
                 .sort((a, b) => b[1] - a[1])
                 .map(([channelId, minutes]) => ({ name: state.channels[channelId], minutes })),
-            active: user.minutes >= config.voiceStats.activeMinutes,
+            active: user.minutes >= config.voiceStats.activeHours * 60,
         }))
         .sort((a, b) => b.minutes - a.minutes || a.name.localeCompare(b.name, 'zh-TW'));
 
@@ -142,10 +142,9 @@ function formatMinutes(minutes) {
 
 function reportValues(state, now) {
     const { people, activeCount, totalMinutes } = summarize(state);
-    const { activeMinutes } = config.voiceStats;
     const summary = [
         `${state.month} 語音統計`,
-        `活躍 ${activeCount} 人（滿 ${activeMinutes} 分鐘）`,
+        `活躍 ${activeCount} 人（滿 ${config.voiceStats.activeHours} 小時）`,
         `進過語音 ${people.length} 人`,
         `合計 ${totalMinutes} 分鐘`,
         partialNote(state),
@@ -277,7 +276,7 @@ function rankingEmbed(state, limit) {
         .setTitle(`🎙️ ${state.month} 語音活躍統計`)
         .setColor(0x5865F2)
         .setDescription([
-            `活躍 **${activeCount}** 人（滿 ${config.voiceStats.activeMinutes} 分鐘），進過語音 ${people.length} 人`,
+            `活躍 **${activeCount}** 人（滿 ${config.voiceStats.activeHours} 小時），進過語音 ${people.length} 人`,
             '',
             ...(lines.length ? lines : ['還沒有紀錄']),
         ].join('\n'));

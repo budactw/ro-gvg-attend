@@ -20,7 +20,7 @@ module.exports = {
     voiceStats: {
         // 同一時間只能有一隻機器人記錄，所以預設關閉，只在正式機打開
         enabled: process.env.VOICE_STATS_ENABLED === 'true',
-        activeMinutes: 60, // 當月累計滿幾分鐘算「活躍」
+        activeHours: 3, // 當月累計滿幾小時算「活躍」
     },
     line: {
         groupUrl: process.env.LINE_GROUP_URL,
