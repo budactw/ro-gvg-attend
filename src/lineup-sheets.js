@@ -1,3 +1,5 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
 const sheetsModule = require('./sheets');
 const config = require('../config/config');
 
@@ -159,7 +161,27 @@ function stripGuildPrefix(name) {
     return name.replace(/^(凌雲閣?|朱諾)\s*-\s*/, '').trim();
 }
 
-// 讀名冊一次，供多筆名稱比對共用
+const ROSTER_DC = 'DC暱稱';
+const ROSTER_DC_ID = 'DC ID';
+
+// 每個人用過的角色名字。名冊改了角色 ID 之後，靠這份紀錄認出名單上還沒換掉的舊名字
+const NAMES_FILE = path.join(__dirname, '..', 'data', 'roster-names.json');
+
+async function loadNameHistory() {
+    try {
+        return JSON.parse(await fs.readFile(NAMES_FILE, 'utf8'));
+    } catch (error) {
+        if (error.code === 'ENOENT') return {};
+        throw error;
+    }
+}
+
+/**
+ * 讀名冊一次，供多筆名稱比對共用。名冊一人一列、最多三隻角色；依表頭找欄位，搬動欄位不影響。
+ * ids 是他所有角色的名字；former 是以前用過、現在沒有人在用的名字；
+ * active 是這場勾選的角色名字，沒填角色 ID 的用角色1 或 DC 暱稱，都沒勾時算角色1。
+ * @returns {Promise<Array<{ row: number, dc: string, dcId: string, key: string, ids: string[], former: string[], active: string[] }>>}
+ */
 async function loadRoster() {
     const sheets = await sheetsModule.initialize();
     const res = await sheets.spreadsheets.values.get({
@@ -167,34 +189,97 @@ async function loadRoster() {
         range: `'${config.google.lineupRosterSheet}'!A1:Z`,
     });
     const [header = [], ...rows] = res.data.values || [];
-    return {
-        rows,
-        dcCol: header.indexOf('DC暱稱'),
-        aliasCols: header.map((h, i) => (/^別名/.test(h) ? i : -1)).filter(i => i >= 0),
-    };
-}
-
-// DC 顯示名稱 → 名冊遊戲 ID：先比 DC暱稱 欄，再比 ID／別名；都對不到就用去掉前綴的暱稱
-function matchRoster({ rows, dcCol, aliasCols }, displayName) {
-    if (dcCol >= 0) {
-        const hit = rows.find(r => (r[dcCol] || '').trim() === displayName.trim());
-        if (hit) return { id: hit[0], matched: true };
+    const titles = header.map(h => h.trim());
+    const dcCol = titles.indexOf(ROSTER_DC);
+    const dcIdCol = titles.indexOf(ROSTER_DC_ID);
+    if (dcCol < 0 || dcIdCol < 0) {
+        throw new Error(`公會名冊找不到「${ROSTER_DC}」或「${ROSTER_DC_ID}」欄`);
     }
+    const slotCols = [1, 2, 3].map(n => ({
+        tick: titles.indexOf(`勾${n}`),
+        job: titles.indexOf(`職業${n}`),
+        id: titles.indexOf(`職業${n}角色ID`),
+    }));
+    const cell = (row, i) => (i < 0 ? '' : (row[i] || '').trim());
+
+    const seen = new Map();
+    const roster = rows.map((row, i) => {
+        const slots = slotCols.map(c => ({
+            ticked: cell(row, c.tick) === 'TRUE' && cell(row, c.job) !== '',
+            id: cell(row, c.id),
+        }));
+        const dc = cell(row, dcCol);
+        const dcId = cell(row, dcIdCol);
+        const base = slots[0].id || stripGuildPrefix(dc);
+        const ticked = slots.filter(slot => slot.ticked);
+        const active = (ticked.length ? ticked : [slots[0]]).map(slot => slot.id || base).filter(Boolean);
+        const ids = [...new Set([...active, ...slots.map(slot => slot.id)].filter(Boolean))];
+        // 同一個人分成多列時，各列的紀錄分開存
+        const nth = seen.get(dcId) || 0;
+        seen.set(dcId, nth + 1);
+        const key = dcId && (nth ? `${dcId}#${nth}` : dcId);
+        return { row: i + 2, dc, dcId, key, ids, active: [...new Set(active)] };
+    }).filter(person => person.ids.length);
+
+    const history = await loadNameHistory();
+    const inUse = new Set(roster.flatMap(p => p.ids));
+    return roster.map(p => ({ ...p, former: (history[p.key] || []).filter(name => !inUse.has(name)) }));
+}
+
+// 記下名冊目前的角色名字；同一個名字換人用時，從原本的人移除
+async function rememberNames(roster) {
+    const history = await loadNameHistory();
+    const inUse = new Set(roster.filter(p => p.key).flatMap(p => p.ids));
+    const next = {};
+    for (const [key, names] of Object.entries(history)) {
+        next[key] = names.filter(name => !inUse.has(name));
+    }
+    for (const p of roster) {
+        if (p.key) next[p.key] = [...(next[p.key] || []), ...p.ids];
+    }
+    const normalize = data => JSON.stringify(Object.entries(data)
+        .map(([key, names]) => [key, [...names].sort()])
+        .filter(([, names]) => names.length)
+        .sort(([a], [b]) => a.localeCompare(b)));
+    if (normalize(next) === normalize(history)) return;
+    await fs.mkdir(path.dirname(NAMES_FILE), { recursive: true });
+    await fs.writeFile(NAMES_FILE, JSON.stringify(next, null, 2), 'utf8');
+}
+
+// Discord 的人 → 名冊上的人：先比 DC ID，再比 DC暱稱，最後用去掉前綴的暱稱比角色 ID；對不到回傳 undefined
+function matchRoster(roster, displayName, userId = '') {
     const stripped = stripGuildPrefix(displayName);
-    const hit = rows.find(r => r[0] === stripped || aliasCols.some(i => (r[i] || '').trim() === stripped));
-    if (hit) return { id: hit[0], matched: true };
-    return { id: stripped, matched: false };
+    return (userId && roster.find(p => p.dcId === userId))
+        || roster.find(p => p.dc === displayName.trim())
+        || roster.find(p => p.ids.includes(stripped));
 }
 
-// 同一個 DC 暱稱可能有多隻角色（名冊多列），回傳這個人的所有遊戲 ID
-function idsOfPerson({ rows, dcCol }, id) {
-    if (dcCol < 0) return [id];
-    const dcNames = new Set(rows.filter(r => r[0] === id).map(r => (r[dcCol] || '').trim()).filter(Boolean));
-    return [id, ...rows.filter(r => r[0] && dcNames.has((r[dcCol] || '').trim())).map(r => r[0])];
+// 名單上的某個名字 → 名冊上的人；現在的角色名字優先於以前用過的
+function findPerson(roster, id) {
+    return roster.find(p => p.ids.includes(id)) || roster.find(p => p.former.includes(id));
 }
 
-async function resolveGameId(displayName) {
-    return matchRoster(await loadRoster(), displayName);
+// 這個人的所有名字（多隻角色都算），同一個 DC 分成多列也一起算
+function namesOf(roster, person) {
+    const rows = roster.filter(p => p === person
+        || (person.dcId ? p.dcId === person.dcId : person.dc && p.dc === person.dc));
+    return [...new Set(rows.flatMap(p => [...p.ids, ...p.former]))];
+}
+
+function idsOfPerson(roster, id) {
+    const person = findPerson(roster, id);
+    return person ? namesOf(roster, person) : [id];
+}
+
+// Discord 的人 → 顯示用的名字與他在名單上的所有名字
+async function resolvePerson(displayName, userId) {
+    const roster = await loadRoster();
+    const person = matchRoster(roster, displayName, userId);
+    if (!person) {
+        const id = stripGuildPrefix(displayName);
+        return { id, matched: false, names: [id] };
+    }
+    return { id: person.active[0] || person.ids[0], matched: true, names: namesOf(roster, person) };
 }
 
 function nowStamp() {
@@ -203,18 +288,20 @@ function nowStamp() {
     return `${d.getFullYear()}/${p(d.getMonth() + 1)}/${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
-// 找出這個人、這一場由 DC 按鈕寫入的列（1-based 列號）
-async function findDcLeaveRows(gameId, session) {
+// 找出這個人、這一場由 DC 按鈕寫入的列（1-based 列號）。有記 DC ID 的比 ID，舊資料比名字
+async function findDcLeaveRows(userId, names, session) {
     const sheets = await sheetsModule.initialize();
     const res = await sheets.spreadsheets.values.get({
         spreadsheetId: config.google.lineupSheetId,
-        range: `'${LEAVE_SHEET}'!A:E`,
+        range: `'${LEAVE_SHEET}'!A:F`,
     });
     const rows = res.data.values || [];
     const hits = [];
     rows.forEach((r, i) => {
         if (i === 0) return;
-        if ((r[1] || '').trim() === gameId && (r[2] || '').trim() === session && (r[4] || '') === DC_LEAVE_NOTE) {
+        const rowUserId = (r[5] || '').trim();
+        const samePerson = rowUserId ? rowUserId === userId : names.includes((r[1] || '').trim());
+        if (samePerson && (r[2] || '').trim() === session && (r[4] || '') === DC_LEAVE_NOTE) {
             hits.push(i + 1);
         }
     });
@@ -225,27 +312,27 @@ async function findDcLeaveRows(gameId, session) {
  * 在請假登記新增一筆 DC 請假（同一人同一場已有就不重複寫）。
  * @returns {{ id: string, matched: boolean }}
  */
-async function addDcLeave(displayName, date) {
+async function addDcLeave(displayName, date, userId) {
     const sheets = await sheetsModule.initialize();
-    const { id, matched } = await resolveGameId(displayName);
+    const { id, matched, names } = await resolvePerson(displayName, userId);
     const session = leaveSessionText(date);
-    if ((await findDcLeaveRows(id, session)).length === 0) {
+    if ((await findDcLeaveRows(userId, [...names, displayName.trim()], session)).length === 0) {
         await sheets.spreadsheets.values.append({
             spreadsheetId: config.google.lineupSheetId,
-            range: `'${LEAVE_SHEET}'!A:E`,
+            range: `'${LEAVE_SHEET}'!A:F`,
             valueInputOption: 'RAW',
             insertDataOption: 'INSERT_ROWS',
-            requestBody: { values: [[nowStamp(), id, session, '', DC_LEAVE_NOTE]] },
+            requestBody: { values: [[nowStamp(), id, session, '', DC_LEAVE_NOTE, userId]] },
         });
     }
     return { id, matched };
 }
 
 /** 刪掉這個人這一場由 DC 按鈕寫入的請假（表單填的不動）。 */
-async function removeDcLeave(displayName, date) {
+async function removeDcLeave(displayName, date, userId) {
     const sheets = await sheetsModule.initialize();
-    const { id } = await resolveGameId(displayName);
-    const rows = await findDcLeaveRows(id, leaveSessionText(date));
+    const { names } = await resolvePerson(displayName, userId);
+    const rows = await findDcLeaveRows(userId, [...names, displayName.trim()], leaveSessionText(date));
     if (rows.length === 0) return 0;
 
     const meta = await sheets.spreadsheets.get({
@@ -292,9 +379,9 @@ function withoutLate(note) {
  * 在組隊表上把這個人的備註加上／拿掉「晚到」。人可能排在多個位置（雙開），每個位置都改。
  * @returns {{ id: string, matched: boolean, cells: number }} cells = 改到幾格；0 代表他不在組隊表上
  */
-async function setLateNote(displayName, sheetTitle, on) {
+async function setLateNote(displayName, sheetTitle, on, userId) {
     const sheets = await sheetsModule.initialize();
-    const { id, matched } = await resolveGameId(displayName);
+    const { id, matched, names } = await resolvePerson(displayName, userId);
     const res = await sheets.spreadsheets.values.get({
         spreadsheetId: config.google.lineupSheetId,
         range: `'${sheetTitle}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`,
@@ -304,7 +391,7 @@ async function setLateNote(displayName, sheetTitle, on) {
     rows.forEach((row, i) => {
         for (const idCol of TEAM_ID_COLUMNS) {
             const idIdx = idCol.charCodeAt(0) - 65;
-            if ((row[idIdx] || '').trim() !== id) continue;
+            if (!names.includes((row[idIdx] || '').trim())) continue;
             const note = row[idIdx + 2] || '';
             const next = on ? withLate(note) : withoutLate(note);
             if (next !== note) {
@@ -344,13 +431,13 @@ function isFormula(value) {
     return String(value ?? '').startsWith('=');
 }
 
-// 這個人佔的每一格（雙開會有多格），含 ID、職業、備註
-function findSlots(grid, id) {
+// 這個人佔的每一格（雙開、多隻角色會有多格），含 ID、職業、備註
+function findSlots(grid, ids) {
     const slots = [];
     grid.forEach((row, i) => {
         for (const col of TEAM_ID_COLUMNS) {
             const idx = col.charCodeAt(0) - 65;
-            if (String(row[idx] ?? '').trim() !== id) continue;
+            if (!ids.includes(String(row[idx] ?? '').trim())) continue;
             slots.push({
                 col,
                 row: LINEUP_FIRST_ROW + i,
@@ -374,7 +461,7 @@ function slotCells(sheetTitle, { col, row, values }) {
  */
 async function clearLeaveSlots(id, sheetTitle) {
     const grid = await readLineupGrid(sheetTitle, 'FORMULA');
-    const slots = grid ? findSlots(grid, id) : [];
+    const slots = grid ? findSlots(grid, idsOfPerson(await loadRoster(), id)) : [];
     if (slots.length) {
         const sheets = await sheetsModule.initialize();
         await sheets.spreadsheets.values.batchClear({
@@ -392,7 +479,7 @@ async function clearLeaveSlots(id, sheetTitle) {
 async function restoreLeaveSlots(sheetTitle, slots) {
     if (!slots?.length) return { restored: 0, taken: 0 };
     const grid = await readLineupGrid(sheetTitle);
-    if (!grid || findSlots(grid, slots[0].values[0].trim()).length) return { restored: 0, taken: 0 };
+    if (!grid || findSlots(grid, slots.map(slot => slot.values[0].trim())).length) return { restored: 0, taken: 0 };
 
     const free = slots.filter(({ col, row }) =>
         !(grid[row - LINEUP_FIRST_ROW]?.[col.charCodeAt(0) - 65] || '').trim());
@@ -423,7 +510,7 @@ const ATTENDANCE_COLORS = {
  * 每次都重算整張表，所以中途換人、補到場都會更新。
  * 同一個 DC 暱稱的多隻角色視為同一人，出席與請假都一起算。
  * 未到只在 final（活動結束）時才塗；請假的人不算未到；
- * 名冊沒填 DC 暱稱、出席裡也沒看到的人無從判斷，保持白底並回報在 unknown。
+ * 名冊沒填 DC、出席裡也沒看到的人無從判斷，保持白底並回報在 unknown。
  * @param {Date} date
  * @param {{ onTime: string[], late: string[] }} stats DC 顯示名稱
  * @param {{ final?: boolean, title?: string }} options
@@ -444,10 +531,13 @@ async function paintAttendance(date, stats, { final = false, title = lineupSheet
     const { sheetId } = sheet.properties;
 
     const roster = await loadRoster();
-    const idsOf = names => new Set(names.flatMap(n => idsOfPerson(roster, matchRoster(roster, n).id)));
+    const idsOf = names => new Set(names.flatMap(n => {
+        const person = matchRoster(roster, n);
+        return person ? namesOf(roster, person) : [stripGuildPrefix(n)];
+    }));
     const onTime = idsOf(stats.onTime);
     const late = idsOf(stats.late);
-    const hasDc = new Set(roster.rows.filter(r => (r[roster.dcCol] || '').trim()).map(r => r[0]));
+    const hasDc = new Set(roster.filter(p => p.dc || p.dcId).flatMap(p => namesOf(roster, p)));
 
     const res = await sheets.spreadsheets.values.batchGet({
         spreadsheetId: lineupSheetId,
@@ -515,6 +605,144 @@ async function freezeClasses(sheetTitle) {
     return data.length;
 }
 
+function columnLetter(index) {
+    return String.fromCharCode(65 + index);
+}
+
+/**
+ * 用 DC 伺服器的成員資料補名冊：沒有 DC ID 的依暱稱補上，改過暱稱的依 DC ID 更新成新暱稱。
+ * 有兩個人暱稱相同時無法判斷，不補。
+ * @param {Array<{ id: string, name: string }>} members
+ * @returns {Promise<number>} 改了幾格
+ */
+async function syncRosterMembers(members) {
+    const { lineupSheetId, lineupRosterSheet } = config.google;
+    if (!lineupSheetId || members.length === 0) return 0;
+    const sheets = await sheetsModule.initialize();
+    const res = await sheets.spreadsheets.values.get({
+        spreadsheetId: lineupSheetId,
+        range: `'${lineupRosterSheet}'!A1:Z`,
+    });
+    const [header = [], ...rows] = res.data.values || [];
+    const titles = header.map(h => h.trim());
+    const dcCol = titles.indexOf(ROSTER_DC);
+    const dcIdCol = titles.indexOf(ROSTER_DC_ID);
+    if (dcCol < 0 || dcIdCol < 0) {
+        throw new Error(`公會名冊找不到「${ROSTER_DC}」或「${ROSTER_DC_ID}」欄`);
+    }
+
+    const byId = new Map(members.map(m => [m.id, m.name.trim()]));
+    const data = [];
+    rows.forEach((row, i) => {
+        const dc = (row[dcCol] || '').trim();
+        const dcId = (row[dcIdCol] || '').trim();
+        const put = (col, value) => data.push({
+            range: `'${lineupRosterSheet}'!${columnLetter(col)}${i + 2}`,
+            values: [[value]],
+        });
+        if (dcId) {
+            const name = byId.get(dcId);
+            if (name && name !== dc) put(dcCol, name);
+        } else if (dc) {
+            const hits = members.filter(m => m.name.trim() === dc);
+            if (hits.length === 1) put(dcIdCol, hits[0].id);
+        }
+    });
+    if (data.length) {
+        // RAW：DC ID 位數太長，當成數字會失真
+        await sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId: lineupSheetId,
+            requestBody: { valueInputOption: 'RAW', data },
+        });
+        console.log(`[名冊] 依 DC 成員更新 ${data.length} 格`);
+    }
+    return data.length;
+}
+
+/**
+ * 算出組隊表上哪些名字要換成名冊勾選的角色名字。
+ * 已經是勾選的角色就不動；目標名字已排在別格時也不動，避免同一隻角色出現兩次。
+ * @returns {Array<{ col: string, row: number, from: string, to: string }>}
+ */
+function planNameChanges(roster, grid) {
+    const cells = [];
+    for (const col of TEAM_ID_COLUMNS) {
+        const idx = col.charCodeAt(0) - 65;
+        grid.forEach((row, i) => {
+            const from = (row[idx] || '').trim();
+            if (from) cells.push({ col, row: LINEUP_FIRST_ROW + i, from });
+        });
+    }
+    const used = new Set(cells.map(c => c.from));
+    const changes = [];
+    // 角色改名的格子先換，剩下的名額才給沒勾的角色
+    const stale = cells
+        .map(cell => ({ cell, person: findPerson(roster, cell.from) }))
+        .filter(({ cell, person }) => person && !person.active.includes(cell.from))
+        .sort((a, b) => a.person.ids.includes(a.cell.from) - b.person.ids.includes(b.cell.from));
+    for (const { cell, person } of stale) {
+        const to = person.active.find(name => !used.has(name));
+        if (!to) continue;
+        used.add(to);
+        changes.push({ ...cell, to });
+    }
+    return changes;
+}
+
+// 從分頁名稱推出城戰日期；不是城戰名單分頁時回傳 null
+function dateFromLineupTitle(title, now) {
+    const m = /^(\d{2}\/\d{2})城戰名單$/.exec(title);
+    return m && dateFromThreadTitle(`${m[1]}(日)GVG請假`, now);
+}
+
+/**
+ * 名冊改勾角色後，把範本和還沒打完的城戰名單換成那隻角色的名字。過去的名單不動。
+ * @param {{ titles?: string[], now?: Date }} options titles 指定分頁（測試用）
+ * @returns {Promise<number>} 換了幾格
+ */
+async function syncLineupNames({ titles, now = new Date() } = {}) {
+    const { lineupSheetId, lineupTemplateSheet } = config.google;
+    if (!lineupSheetId) return 0;
+    const sheets = await sheetsModule.initialize();
+    if (!titles) {
+        const meta = await sheets.spreadsheets.get({
+            spreadsheetId: lineupSheetId,
+            fields: 'sheets.properties.title',
+        });
+        titles = meta.data.sheets.map(s => s.properties.title).filter(title => {
+            if (title === lineupTemplateSheet) return true;
+            const date = dateFromLineupTitle(title, now);
+            if (!date) return false;
+            date.setHours(config.schedule.endHour, 0, 0, 0);
+            return now < date;
+        });
+    }
+    const roster = await loadRoster();
+    if (titles.length === 0) {
+        await rememberNames(roster);
+        return 0;
+    }
+    const res = await sheets.spreadsheets.values.batchGet({
+        spreadsheetId: lineupSheetId,
+        ranges: titles.map(title => `'${title}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`),
+    });
+    const changes = res.data.valueRanges.flatMap((v, i) =>
+        planNameChanges(roster, v.values || []).map(change => ({ ...change, title: titles[i] })));
+    if (changes.length) {
+        await sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId: lineupSheetId,
+            requestBody: {
+                valueInputOption: 'RAW',
+                data: changes.map(c => ({ range: `'${c.title}'!${c.col}${c.row}`, values: [[c.to]] })),
+            },
+        });
+        console.log(`[組隊表] 依名冊勾選更換角色：${changes.map(c => `${c.title} ${c.from}→${c.to}`).join('、')}`);
+    }
+    // 名單換完才記新名字，中途失敗下次還能重來
+    await rememberNames(roster);
+    return changes.length;
+}
+
 /** 讀今天的出席統計並塗色；失敗只記 log，不影響出席記錄本身。 */
 async function syncTodayAttendance({ final = false } = {}) {
     try {
@@ -531,7 +759,7 @@ async function syncTodayAttendance({ final = false } = {}) {
         }
         console.log(`[組隊表] 編號底色已更新：準時 ${result.onTime.length}、遲到 ${result.late.length}、未到 ${result.absent.length}`);
         if (result.unknown.length) {
-            console.log(`[組隊表] 名冊沒有 DC 暱稱、無法判斷出席：${result.unknown.join('、')}`);
+            console.log(`[組隊表] 名冊沒有 DC、無法判斷出席：${result.unknown.join('、')}`);
         }
     } catch (error) {
         console.error('[組隊表] 編號底色更新失敗:', error.message);
@@ -550,6 +778,8 @@ module.exports = {
     clearLeaveSlots,
     restoreLeaveSlots,
     freezeClasses,
+    syncRosterMembers,
+    syncLineupNames,
     paintAttendance,
     syncTodayAttendance,
 };

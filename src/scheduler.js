@@ -227,6 +227,38 @@ async function sendSummary() {
     }
 }
 
+// 伺服器成員只在第一次整批抓，之後的改名、加入由 discord.js 的快取自動更新
+let membersFetched = false;
+
+async function getGuildMembers() {
+    if (!client?.isReady()) return [];
+    const guild = await client.guilds.fetch(config.discord.guildId);
+    if (!membersFetched) {
+        await guild.members.fetch();
+        membersFetched = true;
+    }
+    return guild.members.cache.map(m => ({ id: m.id, name: m.displayName }));
+}
+
+// 名冊補 DC ID、更新暱稱；改勾角色後，城戰名單上的名字跟著換。前一次還沒跑完就跳過，相同錯誤只記一次
+let syncingNames = false;
+let lastNameSyncError = null;
+
+async function syncRoster() {
+    if (syncingNames) return;
+    syncingNames = true;
+    try {
+        await lineupSheets.syncRosterMembers(await getGuildMembers());
+        await lineupSheets.syncLineupNames();
+        lastNameSyncError = null;
+    } catch (error) {
+        if (error.message !== lastNameSyncError) console.error('[組隊表] 同步名冊失敗:', error.message);
+        lastNameSyncError = error.message;
+    } finally {
+        syncingNames = false;
+    }
+}
+
 // 設定排程
 function setupSchedule() {
     const { days, startHour, startMinute, endHour, endMinute, intervalMinutes } = config.schedule;
@@ -259,6 +291,8 @@ function setupSchedule() {
             });
         });
     });
+
+    cron.schedule('* * * * *', syncRoster);
 
     console.log('[排程] 已設定公會戰記錄排程');
     console.log(`  - 時間: 每週 ${days.map(d => ['日', '一', '二', '三', '四', '五', '六'][d]).join('、')} ${startHour}:${String(startMinute).padStart(2, '0')}-${endHour}:${String(endMinute).padStart(2, '0')}`);

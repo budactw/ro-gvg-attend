@@ -173,20 +173,20 @@ async function syncToSheet(key, op, threadName, displayName, entry, userId) {
         const sheetTitle = lineupSheets.lineupTitleForThread(threadName, date);
         if (key === 'leave') {
             if (op === 'add') {
-                const { id, matched } = await lineupSheets.addDcLeave(displayName, date);
+                const { id, matched } = await lineupSheets.addDcLeave(displayName, date, userId);
                 const slots = await lineupSheets.clearLeaveSlots(id, sheetTitle);
                 if (slots.length) entry.slots = { ...entry.slots, [userId]: slots };
                 console.log(`[請假帖] 已寫入請假登記：${id}（${threadName}），清空組隊表 ${slots.length} 格`);
-                return matched ? '' : `\n⚠️ 名冊找不到你的 DC 暱稱，已先用「${id}」登記，請幹部到公會名冊補上。`;
+                return matched ? '' : `\n⚠️ 名冊找不到你的 DC，已先用「${id}」登記，請幹部到公會名冊補上。`;
             }
-            const n = await lineupSheets.removeDcLeave(displayName, date);
+            const n = await lineupSheets.removeDcLeave(displayName, date, userId);
             const { restored, taken } = await lineupSheets.restoreLeaveSlots(sheetTitle, entry.slots?.[userId]);
             if (entry.slots) delete entry.slots[userId];
             console.log(`[請假帖] 已從請假登記移除 ${n} 筆：${displayName}（${threadName}），放回組隊表 ${restored} 格`);
             return taken ? '\n⚠️ 你原本的位置已經排了別人，請聯絡幹部重新安排。' : '';
         }
 
-        const { id, cells } = await lineupSheets.setLateNote(displayName, sheetTitle, op === 'add');
+        const { id, cells } = await lineupSheets.setLateNote(displayName, sheetTitle, op === 'add', userId);
         console.log(`[請假帖] ${sheetTitle}｜${id} 備註${op === 'add' ? '加上' : '拿掉'}晚到（${cells} 格）`);
         if (op === 'add' && cells === 0) {
             return `\n（你目前不在「${sheetTitle}」的組隊裡，晚到只記在這個帖子。）`;
