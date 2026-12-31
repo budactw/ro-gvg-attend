@@ -323,8 +323,8 @@ async function setLateNote(displayName, sheetTitle, on) {
 
 // ---- DC 請假 → 清空組隊表上的位置，取消時放回 ----
 
-// 讀組隊區；分頁不存在時回傳 null
-async function readLineupGrid(sheetTitle) {
+// 讀組隊區；分頁不存在時回傳 null。render 用 'FORMULA' 可看出哪些格是公式
+async function readLineupGrid(sheetTitle, render = 'FORMATTED_VALUE') {
     const sheets = await sheetsModule.initialize();
     const meta = await sheets.spreadsheets.get({
         spreadsheetId: config.google.lineupSheetId,
@@ -334,8 +334,14 @@ async function readLineupGrid(sheetTitle) {
     const res = await sheets.spreadsheets.values.get({
         spreadsheetId: config.google.lineupSheetId,
         range: `'${sheetTitle}'!A${LINEUP_FIRST_ROW}:Y${LINEUP_LAST_ROW}`,
+        valueRenderOption: render,
     });
     return res.data.values || [];
+}
+
+// 職業欄平常是公式（依名冊勾選自動帶出），幹部也可以直接選別的職業蓋掉
+function isFormula(value) {
+    return String(value ?? '').startsWith('=');
 }
 
 // 這個人佔的每一格（雙開會有多格），含 ID、職業、備註
@@ -344,33 +350,36 @@ function findSlots(grid, id) {
     grid.forEach((row, i) => {
         for (const col of TEAM_ID_COLUMNS) {
             const idx = col.charCodeAt(0) - 65;
-            if ((row[idx] || '').trim() !== id) continue;
+            if (String(row[idx] ?? '').trim() !== id) continue;
             slots.push({
                 col,
                 row: LINEUP_FIRST_ROW + i,
-                values: [row[idx], row[idx + 1] || '', row[idx + 2] || ''],
+                values: [String(row[idx]), isFormula(row[idx + 1]) ? null : row[idx + 1] || '', row[idx + 2] || ''],
             });
         }
     });
     return slots;
 }
 
-function slotRange(sheetTitle, { col, row }) {
-    return `'${sheetTitle}'!${col}${row}:${colOffset(col, 2)}${row}`;
+// 一個位置要寫入／清除的格子：ID、職業、備註。職業是公式時（values[1] 為 null）不碰，留著給下一個人用
+function slotCells(sheetTitle, { col, row, values }) {
+    return values
+        .map((value, i) => ({ range: `'${sheetTitle}'!${colOffset(col, i)}${row}`, values: [[value]] }))
+        .filter((_, i) => values[i] !== null);
 }
 
 /**
- * 把這個人從組隊表上清掉（ID、職業、備註）。
- * @returns {Array<{ col: string, row: number, values: string[] }>} 清掉的位置，取消請假時用來放回
+ * 把這個人從組隊表上清掉（ID、手選的職業、備註）。
+ * @returns {Array<{ col: string, row: number, values: Array<string|null> }>} 清掉的位置，取消請假時用來放回
  */
 async function clearLeaveSlots(id, sheetTitle) {
-    const grid = await readLineupGrid(sheetTitle);
+    const grid = await readLineupGrid(sheetTitle, 'FORMULA');
     const slots = grid ? findSlots(grid, id) : [];
     if (slots.length) {
         const sheets = await sheetsModule.initialize();
         await sheets.spreadsheets.values.batchClear({
             spreadsheetId: config.google.lineupSheetId,
-            requestBody: { ranges: slots.map(slot => slotRange(sheetTitle, slot)) },
+            requestBody: { ranges: slots.flatMap(slot => slotCells(sheetTitle, slot).map(c => c.range)) },
         });
     }
     return slots;
@@ -393,7 +402,7 @@ async function restoreLeaveSlots(sheetTitle, slots) {
             spreadsheetId: config.google.lineupSheetId,
             requestBody: {
                 valueInputOption: 'RAW',
-                data: free.map(slot => ({ range: slotRange(sheetTitle, slot), values: [slot.values] })),
+                data: free.flatMap(slot => slotCells(sheetTitle, slot)),
             },
         });
     }
@@ -478,10 +487,44 @@ async function paintAttendance(date, stats, { final = false, title = lineupSheet
     return result;
 }
 
+/**
+ * 城戰結束後把職業公式換成當下的值，之後名冊改勾別的職業，過去的名單才不會跟著變。
+ * @returns {Promise<number>} 定格了幾格
+ */
+async function freezeClasses(sheetTitle) {
+    const formulas = await readLineupGrid(sheetTitle, 'FORMULA');
+    if (!formulas) return 0;
+    const shown = await readLineupGrid(sheetTitle);
+    const data = [];
+    formulas.forEach((row, i) => {
+        for (const col of TEAM_ID_COLUMNS) {
+            const idx = col.charCodeAt(0) - 65;
+            const value = shown[i]?.[idx + 1];
+            // 沒排人或公式出錯的格子保留公式
+            if (!row[idx] || !isFormula(row[idx + 1]) || !value || value.startsWith('#')) continue;
+            data.push({ range: `'${sheetTitle}'!${colOffset(col, 1)}${LINEUP_FIRST_ROW + i}`, values: [[value]] });
+        }
+    });
+    if (data.length) {
+        const sheets = await sheetsModule.initialize();
+        await sheets.spreadsheets.values.batchUpdate({
+            spreadsheetId: config.google.lineupSheetId,
+            requestBody: { valueInputOption: 'RAW', data },
+        });
+    }
+    return data.length;
+}
+
 /** 讀今天的出席統計並塗色；失敗只記 log，不影響出席記錄本身。 */
 async function syncTodayAttendance({ final = false } = {}) {
     try {
-        const result = await paintAttendance(new Date(), await sheetsModule.getTodayStats(), { final });
+        const now = new Date();
+        // /test 也會觸發結算，城戰還沒結束時不定格
+        if (final && now.getHours() >= config.schedule.endHour) {
+            const frozen = await freezeClasses(lineupSheetTitle(now));
+            console.log(`[組隊表] 職業已定格 ${frozen} 格`);
+        }
+        const result = await paintAttendance(now, await sheetsModule.getTodayStats(), { final });
         if (!result) {
             console.log('[組隊表] 沒有今天的組隊表或出席資料，略過編號底色');
             return;
@@ -506,6 +549,7 @@ module.exports = {
     setLateNote,
     clearLeaveSlots,
     restoreLeaveSlots,
+    freezeClasses,
     paintAttendance,
     syncTodayAttendance,
 };
