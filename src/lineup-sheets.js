@@ -226,12 +226,6 @@ async function loadRoster() {
     return roster.map(p => ({ ...p, former: (history[p.key] || []).filter(name => !inUse.has(name)) }));
 }
 
-// 名冊上所有人的 DC ID；沒設定組隊試算表時回傳空的
-async function getRosterDcIds() {
-    if (!config.google.lineupSheetId) return new Set();
-    return new Set((await loadRoster()).map(p => p.dcId).filter(Boolean));
-}
-
 // 記下名冊目前的角色名字；同一個名字換人用時，從原本的人移除
 async function rememberNames(roster) {
     const history = await loadNameHistory();
@@ -784,7 +778,6 @@ module.exports = {
     clearLeaveSlots,
     restoreLeaveSlots,
     freezeClasses,
-    getRosterDcIds,
     syncRosterMembers,
     syncLineupNames,
     paintAttendance,
